@@ -38,14 +38,14 @@
 
 /* For development only : */
 %debug 
-%error-verbose
+%define parse.error verbose
 
 /* The parser receives the configuration file filename as parameter */
 %parse-param {char * conffile}
 
 /* Keep track of location */
 %locations 
-%pure-parser
+%define api.pure
 
 %{
 #include "test_netemul.h"
@@ -53,6 +53,7 @@
 
 /* Forward declaration */
 int yyparse(char * conffile);
+int test_netemullex_destroy(void);
 
 /* Parse the configuration file */
 int tne_conf_handle(char * conffile)
@@ -75,6 +76,7 @@ int tne_conf_handle(char * conffile)
 	ret = yyparse(conffile);
 
 	fclose(test_netemulin);
+	CHECK_FCT(test_netemullex_destroy());
 
 	if (ret != 0) {
 		TRACE_DEBUG (INFO, "Unable to parse the configuration file.");

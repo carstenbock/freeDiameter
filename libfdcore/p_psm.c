@@ -213,11 +213,17 @@ static int leave_open_state(struct fd_peer * peer, int skip_failover)
 	fd_list_unlink( &peer->p_actives );
 	CHECK_POSIX( pthread_rwlock_unlock(&fd_g_activ_peers_rw) );
 
+	/* Release producers that selected OPEN before the state changed. */
+	CHECK_FCT(fd_fifo_set_max(peer->p_tosend, 0));
+
 	/* Stop the "out" thread */
 	CHECK_FCT( fd_out_stop(peer) );
 
 	/* Failover the messages */
-	if (!skip_failover) {
+	if (skip_failover) {
+		CHECK_FCT(fd_out_drain(peer));
+	} else {
+		CHECK_FCT(fd_out_wait(peer));
 		fd_peer_failover_msg(peer);
 	}
 
@@ -230,11 +236,11 @@ static int leave_open_state(struct fd_peer * peer, int skip_failover)
 /************************************************************************/
 
 /* Cleanup pending events in the peer */
-void fd_psm_events_free(struct fd_peer * peer)
+static void fd_psm_events_free(struct fifo *events)
 {
 	struct fd_event * ev;
 	/* Purge all events, and free the associated data if any */
-	while (fd_fifo_tryget( peer->p_events, &ev ) == 0) {
+	while (fd_fifo_tryget(events, &ev) == 0) {
 		switch (ev->code) {
 			case FDEVP_CNX_ESTABLISHED: {
 				fd_cnx_destroy(ev->data);
@@ -256,6 +262,22 @@ void fd_psm_events_free(struct fd_peer * peer)
 		}
 		free(ev);
 	}
+}
+
+int fd_psm_events_destroy(struct fd_peer *peer)
+{
+	struct fifo *events;
+
+	CHECK_PARAMS(CHECK_PEER(peer));
+	CHECK_POSIX(pthread_mutex_lock(&peer->p_state_mtx));
+	events = peer->p_events;
+	peer->p_events = NULL;
+	CHECK_POSIX(pthread_mutex_unlock(&peer->p_state_mtx));
+
+	if (!events)
+		return 0;
+	fd_psm_events_free(events);
+	return fd_fifo_del(&events);
 }
 
 /* Read state */
@@ -294,6 +316,8 @@ int fd_psm_change_state(struct fd_peer * peer, int new_state)
 			peer->p_hdr.info.pi_diamid);
 
 
+	if (new_state == STATE_OPEN)
+		CHECK_FCT(fd_fifo_set_max(peer->p_tosend, FD_PEER_SEND_QUEUE_MAX));
 	CHECK_POSIX( pthread_mutex_lock(&peer->p_state_mtx) );
 	peer->p_state = new_state;
 	CHECK_POSIX( pthread_mutex_unlock(&peer->p_state_mtx) );
@@ -302,6 +326,7 @@ int fd_psm_change_state(struct fd_peer * peer, int new_state)
 		CHECK_FCT( leave_open_state(peer, new_state == STATE_CLOSING_GRACE) );
 	}
 	if (old == STATE_CLOSING_GRACE) {
+		CHECK_FCT(fd_out_wait(peer));
 		fd_peer_failover_msg(peer);
 	}
 
@@ -311,14 +336,17 @@ int fd_psm_change_state(struct fd_peer * peer, int new_state)
 
 	if (new_state == STATE_CLOSED) {
 		/* Purge event list */
-		fd_psm_events_free(peer);
+		fd_psm_events_free(peer->p_events);
 
 		/* Reset the counter of pending answers to send */
+		CHECK_POSIX(pthread_mutex_lock(&peer->p_state_mtx));
 		peer->p_reqin_count = 0;
+		CHECK_POSIX(pthread_mutex_unlock(&peer->p_state_mtx));
+		memset(&peer->p_grace_deadline, 0, sizeof(peer->p_grace_deadline));
 
 		/* If the peer is not persistent, we destroy it */
 		if (peer->p_hdr.info.config.pic_flags.persist == PI_PRST_NONE) {
-			CHECK_FCT( fd_event_send(peer->p_events, FDEVP_TERMINATE, 0, NULL) );
+			CHECK_FCT( fd_peer_event_send(peer, FDEVP_TERMINATE, 0, NULL) );
 		}
 	}
 
@@ -376,8 +404,7 @@ void fd_psm_cleanup(struct fd_peer * peer, int terminate)
 	}
 
 	if (terminate) {
-		fd_psm_events_free(peer);
-		CHECK_FCT_DO( fd_fifo_del(&peer->p_events), /* continue */ );
+		CHECK_FCT_DO( fd_psm_events_destroy(peer), /* continue */ );
 	}
 
 }
@@ -397,20 +424,32 @@ void cleanup_setstate(void * arg)
 	return;
 }
 
+static void cleanup_message_work(void *arg)
+{
+	int *active = arg;
+	if (*active) {
+		*active = 0;
+		fd_work_done(NULL);
+	}
+}
+
 /* The state machine thread (controller) */
 static void * p_psm_th( void * arg )
 {
 	struct fd_peer * peer = (struct fd_peer *)arg;
 	int created_started = started ? 1 : 0;
+	int detach_self = 0;
 	int event;
 	size_t ev_sz;
 	void * ev_data;
 	int cur_state;
 	int psm_retries = 0;
+	int message_active = 0;
 
 	CHECK_PARAMS_DO( CHECK_PEER(peer), ASSERT(0) );
 
 	pthread_cleanup_push( cleanup_setstate, arg );
+	pthread_cleanup_push( cleanup_message_work, &message_active );
 
 	/* Set the thread name */
 	{
@@ -435,10 +474,13 @@ static void * p_psm_th( void * arg )
 	}
 
 psm_loop:
+	cleanup_message_work(&message_active);
 	/* Get next event */
 	TRACE_DEBUG(FULL, "'%s' in state '%s' waiting for next event.",
 			peer->p_hdr.info.pi_diamid, STATE_STR(fd_peer_getstate(peer)));
 	CHECK_FCT_DO( fd_event_timedget(peer->p_events, &peer->p_psm_timer, FDEVP_PSM_TIMEOUT, &event, &ev_sz, &ev_data), goto psm_end );
+	fd_work_start();
+	message_active = 1;
 
 	cur_state = fd_peer_getstate(peer);
 	if (cur_state == -1)
@@ -509,7 +551,7 @@ psm_loop:
 			{
 				fd_hook_call(HOOK_MESSAGE_PARSING_ERROR, NULL, peer, &rcv_data, pmdl );
 				free(ev_data);
-				CHECK_FCT_DO( fd_event_send(peer->p_events, FDEVP_CNX_ERROR, 0, NULL), goto psm_reset );
+				CHECK_FCT_DO( fd_peer_event_send(peer, FDEVP_CNX_ERROR, 0, NULL), goto psm_reset );
 				goto psm_loop;
 			} );
 
@@ -553,6 +595,9 @@ psm_loop:
 
 		/* Now handle non-link-local messages */
 		if (fd_msg_is_routable(msg)) {
+			struct fd_work_message *work;
+			CHECK_FCT_DO(fd_work_message_get(msg, &work), goto psm_end);
+			fd_work_message_start(work);
 			switch (cur_state) {
 				/* To maximize compatibility -- should not be a security issue here */
 				case STATE_REOPEN:
@@ -579,7 +624,7 @@ psm_loop:
 					}
 
 					/* Requeue to the global incoming queue */
-					CHECK_FCT_DO(fd_fifo_post(fd_g_incoming, &msg), goto psm_end );
+					CHECK_FCT_DO(fd_work_post_msg(fd_g_incoming, &msg), goto psm_end );
 
 					/* Update the peer timer (only in OPEN state) */
 					if ((cur_state == STATE_OPEN) && (!peer->p_flags.pf_dw_pending)) {
@@ -633,7 +678,7 @@ psm_loop:
 					snprintf(buf, sizeof(buf), "%s: Received invalid answer to Base protocol message, disconnecting...", peer->p_hdr.info.pi_diamid);
 					fd_hook_call(HOOK_MESSAGE_DROPPED, msg, peer, buf, fd_msg_pmdl_get(msg));
 					CHECK_FCT_DO( fd_msg_free(msg), goto psm_end);
-					CHECK_FCT_DO( fd_event_send(peer->p_events, FDEVP_CNX_ERROR, 0, NULL), goto psm_reset );
+					CHECK_FCT_DO( fd_peer_event_send(peer, FDEVP_CNX_ERROR, 0, NULL), goto psm_reset );
 				}
 				goto psm_loop;
 			}
@@ -860,6 +905,10 @@ psm_loop:
 				goto psm_loop;
 
 			case STATE_CLOSED:
+				if (fd_work_is_quiescing()) {
+					fd_psm_next_timeout(peer, 0, DPR_TIMEOUT);
+					goto psm_loop;
+				}
 				LOG_D("%s: Connecting...", peer->p_hdr.info.pi_diamid);
 				CHECK_FCT_DO( fd_psm_change_state(peer, STATE_WAITCNXACK), goto psm_end );
 				fd_psm_next_timeout(peer, 0, CNX_TIMEOUT);
@@ -883,6 +932,24 @@ psm_loop:
 				goto psm_reset;
 
 			case STATE_CLOSING_GRACE:
+				{
+					long sent, received, sending;
+					struct timespec now;
+					CHECK_FCT_DO(fd_out_drain(peer), goto psm_end);
+					CHECK_FCT_DO(fd_p_sr_pending_app(&peer->p_sr, &sent), goto psm_end);
+					CHECK_FCT_DO(fd_peer_get_load_pending(&peer->p_hdr, NULL, &received), goto psm_end);
+					CHECK_POSIX_DO(pthread_mutex_lock(&peer->p_state_mtx), goto psm_end);
+					sending = peer->p_sending;
+					CHECK_POSIX_DO(pthread_mutex_unlock(&peer->p_state_mtx), goto psm_end);
+					CHECK_SYS_DO(clock_gettime(CLOCK_MONOTONIC, &now), goto psm_end);
+					if ((sent || received || sending) && TS_IS_INFERIOR(&now, &peer->p_grace_deadline)) {
+						fd_psm_next_timeout(peer, 0, 1);
+						goto psm_loop;
+					}
+					if (sent || received || sending)
+						LOG_N("Peer %s: closing with pending exchanges [%ld, %ld, %ld]",
+						      peer->p_hdr.info.pi_diamid, sent, received, sending);
+				}
 				/* The grace period is completed, now close */
 				fd_hook_call(HOOK_PEER_CONNECT_FAILED, NULL, peer, "Connection closed", NULL);
 				if (peer->p_flags.pf_localterm || fd_g_peers_shutdown)
@@ -939,16 +1006,23 @@ psm_end:
 		}
 	}
 	fd_psm_cleanup(peer, 1);
-	TRACE_DEBUG(INFO, "'%s'\t-> 'STATE_ZOMBIE' (terminated)\t'%s'",
-			STATE_STR(fd_peer_getstate(peer)),
-			peer->p_hdr.info.pi_diamid);
-	pthread_cleanup_pop(1); /* set STATE_ZOMBIE */
-	peer->p_psm = (pthread_t)NULL;
-	pthread_detach(pthread_self());
 	/* any problems this connection had are gone with it now */
 	peer->p_flags.pf_cnx_pb = 0;
 	/* we will not get any replies to DWRs on this connection any longer */
 	peer->p_flags.pf_dw_pending = 0;
+	TRACE_DEBUG(INFO, "'%s'\t-> 'STATE_ZOMBIE' (terminated)\t'%s'",
+			STATE_STR(fd_peer_getstate(peer)),
+			peer->p_hdr.info.pi_diamid);
+	pthread_cleanup_pop(1);
+	pthread_cleanup_pop(1); /* set STATE_ZOMBIE */
+	CHECK_POSIX_DO(pthread_mutex_lock(&peer->p_state_mtx), return NULL);
+	if ((peer->p_psm != (pthread_t)NULL) && pthread_equal(peer->p_psm, pthread_self())) {
+		peer->p_psm = (pthread_t)NULL;
+		detach_self = 1;
+	}
+	CHECK_POSIX_DO(pthread_mutex_unlock(&peer->p_state_mtx), return NULL);
+	if (detach_self)
+		pthread_detach(pthread_self());
 	return NULL;
 }
 
@@ -959,16 +1033,35 @@ psm_end:
 /* Create the PSM thread of one peer structure */
 int fd_psm_begin(struct fd_peer * peer )
 {
+	int ret;
+
 	TRACE_ENTRY("%p", peer);
 
 	/* Check the peer and state are OK */
 	CHECK_PARAMS( fd_peer_getstate(peer) == STATE_NEW );
 
 	/* Create the FIFO for events */
-	CHECK_FCT( fd_fifo_new(&peer->p_events, 0) );
+	CHECK_POSIX(pthread_mutex_lock(&peer->p_state_mtx));
+	if (peer->p_events) {
+		CHECK_POSIX(pthread_mutex_unlock(&peer->p_state_mtx));
+		return EALREADY;
+	}
+	ret = fd_fifo_new(&peer->p_events, 0);
+	if (ret) {
+		CHECK_POSIX(pthread_mutex_unlock(&peer->p_state_mtx));
+		return ret;
+	}
 
 	/* Create the PSM controller thread */
-	CHECK_POSIX( pthread_create( &peer->p_psm, NULL, p_psm_th, peer ) );
+	ret = pthread_create(&peer->p_psm, NULL, p_psm_th, peer);
+	if (ret) {
+		struct fifo *events = peer->p_events;
+		peer->p_events = NULL;
+		CHECK_POSIX(pthread_mutex_unlock(&peer->p_state_mtx));
+		CHECK_FCT_DO(fd_fifo_del(&events), /* continue */);
+		return ret;
+	}
+	CHECK_POSIX(pthread_mutex_unlock(&peer->p_state_mtx));
 
 	/* We're done */
 	return 0;
@@ -981,7 +1074,10 @@ int fd_psm_terminate(struct fd_peer * peer, char * reason )
 	CHECK_PARAMS( CHECK_PEER(peer) );
 
 	if (fd_peer_getstate(peer) != STATE_ZOMBIE) {
-		CHECK_FCT( fd_event_send(peer->p_events, FDEVP_TERMINATE, 0, reason) );
+		int ret = fd_peer_event_send(peer, FDEVP_TERMINATE, 0, reason);
+		if (ret == EPIPE)
+			return 0;
+		CHECK_FCT(ret);
 	} else {
 		TRACE_DEBUG(FULL, "Peer '%s' was already terminated", peer->p_hdr.info.pi_diamid);
 	}
@@ -991,16 +1087,30 @@ int fd_psm_terminate(struct fd_peer * peer, char * reason )
 /* End the PSM & cleanup the peer structure */
 void fd_psm_abord(struct fd_peer * peer )
 {
+	pthread_t psm;
 	TRACE_ENTRY("%p", peer);
 
-	/* Cancel PSM thread */
-	CHECK_FCT_DO( fd_thr_term(&peer->p_psm), /* continue */ );
+	/* Claim the thread before it can detach itself. */
+	CHECK_POSIX_DO(pthread_mutex_lock(&peer->p_state_mtx), return);
+	psm = peer->p_psm;
+	peer->p_psm = (pthread_t)NULL;
+	CHECK_POSIX_DO(pthread_mutex_unlock(&peer->p_state_mtx), return);
+	CHECK_FCT_DO( fd_thr_term(&psm), /* continue */ );
+
+	/* Cancellation can set ZOMBIE before the normal state transition performs failover. */
+	CHECK_FCT_DO(fd_fifo_set_max(peer->p_tosend, 0), );
+	CHECK_POSIX_DO(pthread_rwlock_wrlock(&fd_g_activ_peers_rw), );
+	fd_list_unlink(&peer->p_actives);
+	CHECK_POSIX_DO(pthread_rwlock_unlock(&fd_g_activ_peers_rw), );
+	if (peer->p_cnxctx)
+		fd_cnx_abort_io(peer->p_cnxctx);
+	if (peer->p_outthr != (pthread_t)NULL)
+		CHECK_FCT_DO(fd_out_stop(peer), );
+	CHECK_FCT_DO(fd_out_wait(peer), );
+	fd_peer_failover_msg(peer);
 
 	/* Cleanup the data */
 	fd_psm_cleanup(peer, 1);
-
-	/* Destroy the event list */
-	CHECK_FCT_DO( fd_fifo_del(&peer->p_events), /* continue */ );
 
 	/* Remaining cleanups are performed in fd_peer_free */
 	return;

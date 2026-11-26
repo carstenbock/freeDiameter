@@ -26,7 +26,7 @@ project('freediameter', 'c',
 )
 
 freeDiameter_version = meson.project_version()
-freeDiameter_soversion = '7'
+freeDiameter_soversion = '9'
 
 prefix = get_option('prefix')
 bindir = join_paths(prefix, get_option('bindir'))
