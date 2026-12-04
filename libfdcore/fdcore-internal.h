@@ -343,6 +343,7 @@ int fd_out_stop(struct fd_peer * peer);
 /* Initiating connections */
 int fd_p_cnx_init(struct fd_peer * peer);
 void fd_p_cnx_abort(struct fd_peer * peer, int cleanup_all);
+void fd_p_cnx_forget(struct fd_peer * peer);
 
 /* Peer sent requests cache */
 int fd_p_sr_store(struct sr_list * srlist, struct msg **req, uint32_t *hbhloc, uint32_t hbh_restore);

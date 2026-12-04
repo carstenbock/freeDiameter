@@ -395,6 +395,22 @@ int fd_p_cnx_init(struct fd_peer * peer)
 	return 0;
 }
 
+/* Forget the connection targets left over from the attempt that led to the
+ * open connection. The next attempt (after this connection is lost) then
+ * builds the list again, which resolves the ConnectTo hostnames again.
+ * Without this, a peer whose address changed (a restarted Kubernetes pod) was
+ * first tried on its old address, one left-over target per Tc period. */
+void fd_p_cnx_forget(struct fd_peer * peer)
+{
+	TRACE_ENTRY("%p", peer);
+	CHECK_PARAMS_DO( CHECK_PEER(peer), return );
+
+	/* not while a connect thread is using the list */
+	if (peer->p_ini_thr == (pthread_t)NULL) {
+		empty_connection_list(peer);
+	}
+}
+
 /* Cancel a connection attempt */
 void fd_p_cnx_abort(struct fd_peer * peer, int cleanup_all)
 {

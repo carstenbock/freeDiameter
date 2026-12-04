@@ -198,6 +198,9 @@ static int enter_open_state(struct fd_peer * peer)
 		peer->p_cb_data = NULL;
 	}
 
+	/* The connection works: the next connection attempt starts with a fresh list of targets */
+	fd_p_cnx_forget(peer);
+
 	/* Start the thread to handle outgoing messages */
 	CHECK_FCT( fd_out_start(peer) );
 
